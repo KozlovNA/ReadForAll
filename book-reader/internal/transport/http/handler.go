@@ -88,7 +88,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	}
 	nav += fmt.Sprintf(` <b>Page %d out of %d</b>`, page, totalPages)
 	if page < totalPages {
-		nav += fmt.Sprintf(` <a href="/read?id=%s&page=%d"> Next`, id, page+1)
+		nav += fmt.Sprintf(` <a href="/read?id=%s&page=%d"> Next</a>`, id, page+1)
 	}
 
 	fmt.Fprintf(w, `
@@ -97,7 +97,8 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 			<hr>
 			<div style="text-align: center; margin: 20px 0;">%s</div>
 			<hr>
-			<pre style="white-space: pre-wrap; word-wrap: break-word; font-family: Georgia, serif; font-size: 18px;">%s</pre>
+			<!-- Replaced the <pre> tag here -->
+			<pre style="white-space: pre-wrap; word-wrap: break-word; font-family: Georgia, serif; font-size: 18px; min-height: 1008px;">%s</pre>
 			<hr>
 			<div style="text-align: center; margin: 20px 0;">%s</div>
 		</div>

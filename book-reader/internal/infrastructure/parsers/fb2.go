@@ -4,8 +4,11 @@ import (
 	"book-reader/internal/domain"
 	"bytes"
 	"encoding/xml"
+	"regexp"
 	"strings"
 	"unicode"
+
+	"golang.org/x/net/html/charset"
 )
 
 type FB2Reader struct{}
@@ -14,8 +17,9 @@ func (f *FB2Reader) Supports() domain.Format { return domain.FormatFB2 }
 
 func (f *FB2Reader) ReadPage(content []byte, pageNum int) (string, int, error) {
 	decoder := xml.NewDecoder(bytes.NewReader(content))
-	var textBuilder strings.Builder
+	decoder.CharsetReader = charset.NewReaderLabel
 
+	var textBuilder strings.Builder
 	inBody := false
 
 	for {
@@ -27,7 +31,9 @@ func (f *FB2Reader) ReadPage(content []byte, pageNum int) (string, int, error) {
 		switch se := t.(type) {
 		case xml.StartElement:
 			if se.Name.Local == "body" {
-				inBody = false
+				inBody = true
+			} else if inBody && se.Name.Local == "empty-line" {
+				textBuilder.WriteString("\n")
 			}
 		case xml.EndElement:
 			if se.Name.Local == "body" {
@@ -38,17 +44,29 @@ func (f *FB2Reader) ReadPage(content []byte, pageNum int) (string, int, error) {
 			}
 		case xml.CharData:
 			if inBody {
-				textBuilder.Write(se)
+				s := string(se)
+				s = strings.ReplaceAll(s, "\n", " ")
+				s = strings.ReplaceAll(s, "\r", " ")
+				s = strings.ReplaceAll(s, "\t", " ")
+				textBuilder.WriteString(s)
 			}
 		}
 	}
 
-	fullText := strings.TrimSpace(textBuilder.String())
+	fullText := textBuilder.String()
+
+	reSpaces := regexp.MustCompile(` {2,}`)
+	fullText = reSpaces.ReplaceAllString(fullText, " ")
+
+	fullText = strings.ReplaceAll(fullText, "\n ", "\n")
+	fullText = strings.ReplaceAll(fullText, " \n", "\n")
+
+	fullText = strings.TrimSpace(fullText)
 	if fullText == "" {
 		return "Book empty", 1, nil
 	}
 
-	pages := smartSplit(fullText, 3000)
+	pages := paginateByVisualLines(fullText, 35, 80)
 	totalPages := len(pages)
 
 	if pageNum < 1 {
@@ -61,35 +79,54 @@ func (f *FB2Reader) ReadPage(content []byte, pageNum int) (string, int, error) {
 	return pages[pageNum-1], totalPages, nil
 }
 
-func smartSplit(text string, chunkSize int) []string {
-	var pages []string
-	runes := []rune(text)
-	n := len(runes)
-	start := 0
+func paginateByVisualLines(text string, linesPerPage int, charsPerLine int) []string {
+	if text == "" {
+		return []string{""}
+	}
 
-	for start < n {
-		end := start + chunkSize
-		if end >= n {
-			pages = append(pages, string(runes[start:]))
-			break
+	var lines []string
+	paragraphs := strings.Split(text, "\n")
+
+	for _, p := range paragraphs {
+		if p == "" {
+			lines = append(lines, "")
+			continue
 		}
 
-		actualEnd := end
-		foundBreak := false
-		for i := end; i > start+(chunkSize/2); i-- {
-			if unicode.IsSpace(runes[i]) {
-				actualEnd = i
-				foundBreak = true
+		runes := []rune(p)
+		for len(runes) > 0 {
+			if len(runes) <= charsPerLine {
+				lines = append(lines, string(runes))
 				break
 			}
+
+			breakPoint := -1
+			for i := charsPerLine; i >= 0; i-- {
+				if i < len(runes) && unicode.IsSpace(runes[i]) {
+					breakPoint = i
+					break
+				}
+			}
+
+			if breakPoint == -1 {
+				lines = append(lines, string(runes[:charsPerLine]))
+				runes = runes[charsPerLine:]
+			} else {
+				lines = append(lines, string(runes[:breakPoint]))
+				runes = runes[breakPoint+1:] // +1 to skip the space itself
+			}
+		}
+	}
+
+	var pages []string
+	for i := 0; i < len(lines); i += linesPerPage {
+		end := i + linesPerPage
+		if end > len(lines) {
+			end = len(lines)
 		}
 
-		if !foundBreak {
-			actualEnd = end
-		}
-
-		pages = append(pages, strings.TrimSpace(string(runes[start:actualEnd])))
-		start = actualEnd
+		pageContent := strings.Join(lines[i:end], "\n")
+		pages = append(pages, pageContent)
 	}
 
 	return pages

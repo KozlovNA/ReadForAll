@@ -3,10 +3,6 @@ package application
 import (
 	"book-reader/internal/domain"
 	"context"
-	"errors"
-	"time"
-
-	"github.com/google/uuid"
 )
 
 type CommentService struct {
@@ -22,21 +18,12 @@ func NewCommentService(repo domain.CommentRepository, eventBus domain.EventBus) 
 }
 
 func (s *CommentService) AddComment(ctx context.Context, bookID string, page int, userID, username, text string) error {
-	if text == "" {
-		return errors.New("комментарий не может быть пустым") // comment cannot be empty
+	comment, err := domain.NewComment(bookID, page, userID, username, text)
+	if err != nil {
+		return err
 	}
 
-	comment := &domain.Comment{
-		ID:        uuid.New().String(),
-		BookID:    bookID,
-		PageNum:   page,
-		UserID:    userID,
-		Username:  username,
-		Text:      text,
-		CreatedAt: time.Now(),
-	}
-
-	err := s.repo.Create(ctx, comment)
+	err = s.repo.Create(ctx, comment)
 	if err != nil {
 		return err
 	}
@@ -48,6 +35,7 @@ func (s *CommentService) AddComment(ctx context.Context, bookID string, page int
 	return nil
 }
 
-func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {
+func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) (
+	[]domain.Comment, error) {
 	return s.repo.GetByBookAndPage(ctx, bookID, page)
 }

@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"github.com/google/uuid"
 )
 
 type Handler struct {
@@ -62,13 +60,14 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.bookService.AddBook(r.Context(), &domain.Book{
-		ID:      uuid.New().String(),
-		Title:   r.FormValue("title"),
-		Author:  r.FormValue("author"),
-		Format:  format,
-		Content: data,
-	})
+	h.bookService.AddBook(
+		r.Context(),
+		r.FormValue("title"),
+		r.FormValue("author"),
+		format,
+		data,
+	)
+
 	http.Redirect(w, r, "/", 303)
 }
 
@@ -151,13 +150,9 @@ func (h *Handler) addComment(w http.ResponseWriter, r *http.Request) {
 	username := r.FormValue("username")
 	text := r.FormValue("text")
 
-	if username == "" {
-		username = "Anonymous"
-	}
-
 	err := h.commentService.AddComment(r.Context(), bookID, page, "anon-id", username, text)
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		http.Error(w, err.Error(), 400)
 		return
 	}
 

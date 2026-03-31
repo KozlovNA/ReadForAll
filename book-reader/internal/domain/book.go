@@ -4,6 +4,8 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 type Format string
@@ -23,6 +25,16 @@ type Book struct {
 	Author  string
 	Format  Format
 	Content []byte
+}
+
+func NewBook(title, author string, format Format, content []byte) *Book {
+	return &Book{
+		ID:      uuid.New().String(),
+		Title:   title,
+		Author:  author,
+		Format:  format,
+		Content: content,
+	}
 }
 
 func ParseFormat(filename string) (Format, error) {

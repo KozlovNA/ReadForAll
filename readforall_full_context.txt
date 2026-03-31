@@ -1,0 +1,1029 @@
+--- PROJECT ARCHITECTURE ---
+.
+./book-reader
+./book-reader/go.mod
+./book-reader/go.sum
+./book-reader/cmd
+./book-reader/cmd/reader
+./book-reader/cmd/reader/main.go
+./book-reader/internal
+./book-reader/internal/application
+./book-reader/internal/application/book_service.go
+./book-reader/internal/application/comment_service.go
+./book-reader/internal/infrastructure
+./book-reader/internal/infrastructure/events
+./book-reader/internal/infrastructure/db
+./book-reader/internal/infrastructure/cache
+./book-reader/internal/infrastructure/parsers
+./book-reader/internal/transport
+./book-reader/internal/transport/http
+./book-reader/internal/domain
+./book-reader/internal/domain/user.go
+./book-reader/internal/domain/book.go
+./book-reader/internal/domain/repository.go
+./book-reader/internal/domain/comment.go
+./book-reader/internal/domain/events.go
+./ReadForAll.pdf
+./readforall_full_context.txt
+./docker-compose.yml
+./bundle.sh
+./Dockerfile
+
+--- END OF ARCHITECTURE ---
+
+--- FILE: Dockerfile ---
+FROM golang:1.25-alpine AS builder
+WORKDIR /app
+COPY book-reader/go.mod book-reader/go.sum ./
+RUN go mod download
+COPY book-reader/ .
+RUN CGO_ENABLED=0 go build -o main ./cmd/reader/main.go
+
+FROM alpine:latest
+WORKDIR /app
+COPY --from=builder /app/main .
+CMD ["./main"]
+--- END OF FILE ---
+
+--- FILE: docker-compose.yml ---
+version: '3.8'
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: reader_db
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U user -d reader_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://user:password@db:5432/reader_db?sslmode=disable
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/go.mod ---
+module book-reader
+
+go 1.25.0
+
+require (
+	github.com/google/uuid v1.6.0
+	github.com/ledongthuc/pdf v0.0.0-20250511090121-5959a4027728
+	github.com/lib/pq v1.12.0
+	golang.org/x/net v0.52.0
+)
+
+require golang.org/x/text v0.35.0 // indirect
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/cmd/reader/main.go ---
+package main
+
+import (
+	"book-reader/internal/application"
+	"book-reader/internal/domain"
+	"book-reader/internal/infrastructure/cache"
+	"book-reader/internal/infrastructure/db"
+	"book-reader/internal/infrastructure/events"
+	"book-reader/internal/infrastructure/parsers"
+	transport "book-reader/internal/transport/http"
+	"context"
+	"database/sql"
+	"log"
+	"net/http"
+	"os"
+
+	_ "github.com/lib/pq"
+)
+
+func main() {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://user:password@localhost:5432/reader_db?sslmode=disable"
+	}
+
+	conn, err := sql.Open("postgres", dsn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Perform DB Migrations
+	_, err = conn.Exec(`
+		CREATE TABLE IF NOT EXISTS books (
+			id TEXT PRIMARY KEY, title TEXT, author TEXT, format TEXT, content BYTEA
+		);
+		CREATE TABLE IF NOT EXISTS comments (
+			id TEXT PRIMARY KEY, 
+			book_id TEXT, 
+			page_num INT, 
+			user_id TEXT, 
+			username TEXT, 
+			text TEXT, 
+			created_at TIMESTAMP
+		);
+	`)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// 1. Infrastructure (Event Bus, Repositories)
+	eventBus := events.NewLocalEventBus()
+
+	bookRepo, _ := db.NewPostgresBookRepository(dsn)
+	cachedBookRepo := cache.NewCachedBookRepository(bookRepo)
+	commentRepo := db.NewPostgresCommentRepository(conn)
+
+	// Subscribe to DDD Policies (e.g. Logging that a comment was made)
+	eventBus.Subscribe("CommentAdded", func(ctx context.Context, e domain.Event) error {
+		commentEvent := e.(domain.CommentAddedEvent)
+		log.Printf("[EVENT] User %s added a comment to Book %s, Page %d",
+			commentEvent.Comment.Username,
+			commentEvent.Comment.BookID,
+			commentEvent.Comment.PageNum)
+		return nil
+	})
+
+	// 2. Application Services
+	bookSvc := application.NewBookService(cachedBookRepo)
+	bookSvc.RegisterReader(&parsers.PDFReader{})
+	bookSvc.RegisterReader(&parsers.FB2Reader{})
+
+	commentSvc := application.NewCommentService(commentRepo, eventBus)
+
+	// 3. Interface Adapters (HTTP)
+	h := transport.NewHandler(bookSvc, commentSvc)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	log.Println("Listening on :8080...")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/application/book_service.go ---
+package application
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"fmt"
+)
+
+// Application service. Handles reading operations.
+type BookService struct {
+	repo    domain.BookRepository
+	readers map[domain.Format]domain.FormatReader
+}
+
+func NewBookService(repo domain.BookRepository) *BookService {
+	return &BookService{
+		repo:    repo,
+		readers: make(map[domain.Format]domain.FormatReader),
+	}
+}
+
+// Pattern: Strategy. Dynamically adds support of new formats
+func (s *BookService) RegisterReader(reader domain.FormatReader) {
+	s.readers[reader.Supports()] = reader
+}
+
+func (s *BookService) ListBooks(ctx context.Context) ([]domain.Book, error) {
+	return s.repo.GetAll(ctx)
+}
+
+func (s *BookService) AddBook(ctx context.Context, b *domain.Book) error {
+	return s.repo.Save(ctx, b)
+}
+
+// Main Use Case
+func (s *BookService) ReadBookPage(ctx context.Context, bookID string, page int) (string, int, error) {
+	book, err := s.repo.GetByID(ctx, bookID)
+	if err != nil {
+		return "", 0, fmt.Errorf("Error while getting a book: %w", err)
+	}
+
+	reader, ok := s.readers[book.Format]
+	if !ok {
+		return "", 0, fmt.Errorf("%w: %s", domain.ErrUnsupportedFormat, book.Format)
+	}
+
+	return reader.ReadPage(book.Content, page)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/application/comment_service.go ---
+package application
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type CommentService struct {
+	repo     domain.CommentRepository
+	eventBus domain.EventBus
+}
+
+func NewCommentService(repo domain.CommentRepository, eventBus domain.EventBus) *CommentService {
+	return &CommentService{
+		repo:     repo,
+		eventBus: eventBus,
+	}
+}
+
+func (s *CommentService) AddComment(ctx context.Context, bookID string, page int, userID, username, text string) error {
+	if text == "" {
+		return errors.New("комментарий не может быть пустым") // comment cannot be empty
+	}
+
+	comment := &domain.Comment{
+		ID:        uuid.New().String(),
+		BookID:    bookID,
+		PageNum:   page,
+		UserID:    userID,
+		Username:  username,
+		Text:      text,
+		CreatedAt: time.Now(),
+	}
+
+	err := s.repo.Create(ctx, comment)
+	if err != nil {
+		return err
+	}
+
+	if s.eventBus != nil {
+		_ = s.eventBus.Publish(ctx, domain.CommentAddedEvent{Comment: comment})
+	}
+
+	return nil
+}
+
+func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {
+	return s.repo.GetByBookAndPage(ctx, bookID, page)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/events/local_bus.go ---
+package events
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"log"
+	"sync"
+)
+
+type LocalEventBus struct {
+	handlers map[string][]func(context.Context, domain.Event) error
+	mu       sync.RWMutex
+}
+
+func NewLocalEventBus() *LocalEventBus {
+	return &LocalEventBus{
+		handlers: make(map[string][]func(context.Context, domain.Event) error),
+	}
+}
+
+func (b *LocalEventBus) Publish(ctx context.Context, event domain.Event) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, handler := range b.handlers[event.EventName()] {
+		if err := handler(ctx, event); err != nil {
+			log.Printf("Event Handler Error for %s: %v", event.EventName(), err)
+		}
+	}
+	return nil
+}
+
+func (b *LocalEventBus) Subscribe(eventName string, handler func(context.Context, domain.Event) error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.handlers[eventName] = append(b.handlers[eventName], handler)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/db/postgres_repo.go ---
+package db
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"database/sql"
+
+	_ "github.com/lib/pq"
+)
+
+type PostgresBookRepository struct {
+	db *sql.DB
+}
+
+func NewPostgresBookRepository(connStr string) (*PostgresBookRepository, error) {
+	db, err := sql.Open("postgres", connStr)
+	if err != nil {
+		return nil, err
+	}
+	return &PostgresBookRepository{db: db}, nil
+}
+
+func (r *PostgresBookRepository) GetByID(ctx context.Context, id string) (*domain.Book, error) {
+	row := r.db.QueryRowContext(ctx, "SELECT id, title, author, format, content FROM books WHERE id = $1", id)
+	var b domain.Book
+	err := row.Scan(&b.ID, &b.Title, &b.Author, &b.Format, &b.Content)
+	if err == sql.ErrNoRows {
+		return nil, domain.ErrBookNotFound
+	}
+	return &b, err
+}
+
+func (r *PostgresBookRepository) Save(ctx context.Context, b *domain.Book) error {
+	_, err := r.db.ExecContext(ctx, "INSERT INTO books (id, title, author, format, content) VALUES ($1, $2, $3, $4, $5)", b.ID, b.Title, b.Author, b.Format, b.Content)
+	return err
+}
+
+func (r *PostgresBookRepository) GetAll(ctx context.Context) ([]domain.Book, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT id, title, author, format FROM books")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var books []domain.Book
+	for rows.Next() {
+		var b domain.Book
+		rows.Scan(&b.ID, &b.Title, &b.Author, &b.Format)
+		books = append(books, b)
+	}
+	return books, nil
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/db/postgres_user_repo.go ---
+package db
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"database/sql"
+)
+
+type PostgresCommentRepository struct {
+	db *sql.DB
+}
+
+func NewPostgresCommentRepository(db *sql.DB) *PostgresCommentRepository {
+	return &PostgresCommentRepository{db: db}
+}
+
+func (r *PostgresCommentRepository) Create(ctx context.Context, c *domain.Comment) error {
+	_, err := r.db.ExecContext(ctx,
+		"INSERT INTO comments (id, book_id, page_num, user_id, username, text, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		c.ID, c.BookID, c.PageNum, c.UserID, c.Username, c.Text, c.CreatedAt)
+	return err
+}
+
+func (r *PostgresCommentRepository) GetByBookAndPage(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {
+	rows, err := r.db.QueryContext(ctx,
+		"SELECT id, book_id, page_num, user_id, username, text, created_at FROM comments WHERE book_id = $1 AND page_num = $2 ORDER BY created_at ASC",
+		bookID, page)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var comments []domain.Comment
+	for rows.Next() {
+		var c domain.Comment
+		if err := rows.Scan(&c.ID, &c.BookID, &c.PageNum, &c.UserID, &c.Username, &c.Text, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		comments = append(comments, c)
+	}
+	return comments, nil
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/cache/proxy_repo.go ---
+package cache
+
+import (
+	"book-reader/internal/domain"
+	"context"
+	"fmt"
+	"sync"
+)
+
+type CachedBookRepository struct {
+	baseRepo domain.BookRepository
+	cache    map[string]*domain.Book
+	mu       sync.RWMutex
+}
+
+func NewCachedBookRepository(base domain.BookRepository) *CachedBookRepository {
+	return &CachedBookRepository{
+		baseRepo: base,
+		cache:    make(map[string]*domain.Book),
+	}
+}
+
+func (c *CachedBookRepository) GetByID(ctx context.Context, id string) (*domain.Book, error) {
+	c.mu.RLock()
+	if cachedBook, found := c.cache[id]; found {
+		c.mu.RUnlock()
+		fmt.Printf("[CACHE PROXY] book ID:%s has been found in cache\n", id)
+		return cachedBook, nil
+	}
+	c.mu.RUnlock()
+
+	fmt.Printf("[CACHE PROXY] book ID:%s has NOT been found in cache, procced in db\n", id)
+
+	book, err := c.baseRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	c.cache[id] = book
+	c.mu.Unlock()
+
+	return book, nil
+}
+
+func (c *CachedBookRepository) GetAll(ctx context.Context) ([]domain.Book, error) {
+	return c.baseRepo.GetAll(ctx)
+}
+
+func (c *CachedBookRepository) Save(ctx context.Context, b *domain.Book) error {
+	if err := c.baseRepo.Save(ctx, b); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.cache[b.ID] = b
+	c.mu.Unlock()
+	return nil
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/parsers/fb2.go ---
+package parsers
+
+import (
+	"book-reader/internal/domain"
+	"bytes"
+	"encoding/xml"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"golang.org/x/net/html/charset"
+)
+
+type FB2Reader struct{}
+
+func (f *FB2Reader) Supports() domain.Format { return domain.FormatFB2 }
+
+func (f *FB2Reader) ReadPage(content []byte, pageNum int) (string, int, error) {
+	decoder := xml.NewDecoder(bytes.NewReader(content))
+	decoder.CharsetReader = charset.NewReaderLabel
+
+	var textBuilder strings.Builder
+	inBody := false
+
+	for {
+		t, err := decoder.Token()
+		if err != nil {
+			break
+		}
+
+		switch se := t.(type) {
+		case xml.StartElement:
+			if se.Name.Local == "body" {
+				inBody = true
+			} else if inBody && se.Name.Local == "empty-line" {
+				textBuilder.WriteString("\n")
+			}
+		case xml.EndElement:
+			if se.Name.Local == "body" {
+				inBody = false
+			}
+			if inBody && (se.Name.Local == "p" || se.Name.Local == "v" || se.Name.Local == "title") {
+				textBuilder.WriteString("\n\n")
+			}
+		case xml.CharData:
+			if inBody {
+				s := string(se)
+				s = strings.ReplaceAll(s, "\n", " ")
+				s = strings.ReplaceAll(s, "\r", " ")
+				s = strings.ReplaceAll(s, "\t", " ")
+				textBuilder.WriteString(s)
+			}
+		}
+	}
+
+	fullText := textBuilder.String()
+
+	reSpaces := regexp.MustCompile(` {2,}`)
+	fullText = reSpaces.ReplaceAllString(fullText, " ")
+
+	fullText = strings.ReplaceAll(fullText, "\n ", "\n")
+	fullText = strings.ReplaceAll(fullText, " \n", "\n")
+
+	fullText = strings.TrimSpace(fullText)
+	if fullText == "" {
+		return "Book empty", 1, nil
+	}
+
+	pages := paginateByVisualLines(fullText, 35, 80)
+	totalPages := len(pages)
+
+	if pageNum < 1 {
+		pageNum = 1
+	}
+	if pageNum > totalPages {
+		pageNum = totalPages
+	}
+
+	return pages[pageNum-1], totalPages, nil
+}
+
+func paginateByVisualLines(text string, linesPerPage int, charsPerLine int) []string {
+	if text == "" {
+		return []string{""}
+	}
+
+	var lines []string
+	paragraphs := strings.Split(text, "\n")
+
+	for _, p := range paragraphs {
+		if p == "" {
+			lines = append(lines, "")
+			continue
+		}
+
+		runes := []rune(p)
+		for len(runes) > 0 {
+			if len(runes) <= charsPerLine {
+				lines = append(lines, string(runes))
+				break
+			}
+
+			breakPoint := -1
+			for i := charsPerLine; i >= 0; i-- {
+				if i < len(runes) && unicode.IsSpace(runes[i]) {
+					breakPoint = i
+					break
+				}
+			}
+
+			if breakPoint == -1 {
+				lines = append(lines, string(runes[:charsPerLine]))
+				runes = runes[charsPerLine:]
+			} else {
+				lines = append(lines, string(runes[:breakPoint]))
+				runes = runes[breakPoint+1:] // +1 to skip the space itself
+			}
+		}
+	}
+
+	var pages []string
+	for i := 0; i < len(lines); i += linesPerPage {
+		end := i + linesPerPage
+		if end > len(lines) {
+			end = len(lines)
+		}
+
+		pageContent := strings.Join(lines[i:end], "\n")
+		pages = append(pages, pageContent)
+	}
+
+	return pages
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/infrastructure/parsers/pdf.go ---
+package parsers
+
+import (
+	"book-reader/internal/domain"
+	"bytes"
+	"fmt"
+
+	"github.com/ledongthuc/pdf"
+)
+
+type PDFReader struct{}
+
+func (p *PDFReader) Supports() domain.Format {
+	return domain.FormatPDF
+}
+
+func (p *PDFReader) ReadPage(content []byte, pageNum int) (string, int, error) {
+	if len(content) == 0 {
+		return "", 0, fmt.Errorf("Empty Content")
+	}
+
+	r, err := pdf.NewReader(bytes.NewReader(content), int64(len(content)))
+	if err != nil {
+		return "", 0, err
+	}
+
+	totalPages := r.NumPage()
+	if totalPages == 0 {
+		return "Empty document", 1, nil
+	}
+
+	if pageNum < 1 {
+		pageNum = 1
+	}
+	if pageNum > totalPages {
+		pageNum = totalPages
+	}
+
+	page := r.Page(pageNum)
+	if page.V.IsNull() {
+		return "", totalPages, fmt.Errorf("Page not found")
+	}
+
+	text, err := page.GetPlainText(nil)
+	if err != nil {
+		return "", totalPages, err
+	}
+
+	return text, totalPages, nil
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/transport/http/session.go ---
+package http
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"sync"
+)
+
+type SessionData struct {
+	UserID   string
+	Username string
+}
+
+type SessionManager struct {
+	sessions map[string]SessionData
+	mu       sync.RWMutex
+}
+
+func NewSessionManager() *SessionManager {
+	return &SessionManager{sessions: make(map[string]SessionData)}
+}
+
+func (s *SessionManager) CreateSession(userID, username string) string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	token := hex.EncodeToString(b)
+
+	s.mu.Lock()
+	s.sessions[token] = SessionData{UserID: userID, Username: username}
+	s.mu.Unlock()
+
+	return token
+}
+
+func (s *SessionManager) GetUser(token string) (string, string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, ok := s.sessions[token]
+	return data.UserID, data.Username, ok
+}
+
+func (s *SessionManager) DeleteSession(token string) {
+	s.mu.Lock()
+	delete(s.sessions, token)
+	s.mu.Unlock()
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/transport/http/handler.go ---
+package http
+
+import (
+	"book-reader/internal/application"
+	"book-reader/internal/domain"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+type Handler struct {
+	bookService    *application.BookService
+	commentService *application.CommentService
+}
+
+func NewHandler(bs *application.BookService, cs *application.CommentService) *Handler {
+	return &Handler{
+		bookService:    bs,
+		commentService: cs,
+	}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/", h.index)
+	mux.HandleFunc("/upload", h.upload)
+	mux.HandleFunc("/read", h.read)
+	mux.HandleFunc("/comment", h.addComment)
+}
+
+func (h *Handler) index(w http.ResponseWriter, r *http.Request) {
+	books, _ := h.bookService.ListBooks(r.Context())
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, `<h1>Library</h1>
+		<form action="/upload" method="post" enctype="multipart/form-data">
+			Title: <input name="title"> Author: <input name="author">
+			File: <input type="file" name="file" accept=".pdf,.fb2">
+			<button> Upload </button>
+		</form><hr><ul>`)
+	for _, b := range books {
+		fmt.Fprintf(w, "<li>%s (%s) <a href='/read?id=%s'>Read</a></li>", b.Title, b.Author, b.ID)
+	}
+	fmt.Fprint(w, "</ul>")
+}
+
+func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
+	f, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "file error", 400)
+		return
+	}
+	defer f.Close()
+	data, _ := io.ReadAll(f)
+
+	format, err := domain.ParseFormat(header.Filename)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+
+	h.bookService.AddBook(r.Context(), &domain.Book{
+		ID:      uuid.New().String(),
+		Title:   r.FormValue("title"),
+		Author:  r.FormValue("author"),
+		Format:  format,
+		Content: data,
+	})
+	http.Redirect(w, r, "/", 303)
+}
+
+func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	pageStr := r.URL.Query().Get("page")
+	page, _ := strconv.Atoi(pageStr)
+	if page < 1 {
+		page = 1
+	}
+
+	txt, totalPages, err := h.bookService.ReadBookPage(r.Context(), id, page)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	comments, _ := h.commentService.GetPageComments(r.Context(), id, page)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+
+	nav := ""
+	if page > 1 {
+		nav += fmt.Sprintf(`<a href="/read?id=%s&page=%d"> Back</a>`, id, page-1)
+	}
+	nav += fmt.Sprintf(` <b>Page %d out of %d</b>`, page, totalPages)
+	if page < totalPages {
+		nav += fmt.Sprintf(` <a href="/read?id=%s&page=%d"> Next</a>`, id, page+1)
+	}
+
+	var commentsBuilder strings.Builder
+	for _, c := range comments {
+		commentsBuilder.WriteString(fmt.Sprintf(
+			`<div style="border-bottom: 1px solid #ccc; padding: 10px 0;">
+				<strong>%s</strong> <span style="font-size: 0.8em; color: gray;">%s</span>
+				<p style="margin: 5px 0;">%s</p>
+			</div>`, c.Username, c.CreatedAt.Format("02 Jan 15:04"), c.Text))
+	}
+	if len(comments) == 0 {
+		commentsBuilder.WriteString("<p style='color: gray;'>No comments yet. Be the first!</p>")
+	}
+
+	commentForm := fmt.Sprintf(`
+		<form action="/comment" method="POST" style="margin-top: 20px;">
+			<input type="hidden" name="book_id" value="%s">
+			<input type="hidden" name="page" value="%d">
+			<input type="text" name="username" placeholder="Your Name" required style="width: 100%%; margin-bottom: 10px; padding: 5px;"><br>
+			<textarea name="text" rows="3" placeholder="Leave a comment on this page..." required style="width: 100%%; margin-bottom: 10px; padding: 5px;"></textarea><br>
+			<button type="submit" style="padding: 10px 20px;">Submit Comment</button>
+		</form>
+	`, id, page)
+
+	fmt.Fprintf(w, `
+		<div style="max-width: 800px; margin: 0 auto; font-family: sans-serif; line-height: 1.6;">
+			<a href='/'> To the Library</a>
+			<hr>
+			<div style="text-align: center; margin: 20px 0;">%s</div>
+			<hr>
+			<pre style="white-space: pre-wrap; word-wrap: break-word; font-family: Georgia, serif; font-size: 18px; min-height: 500px;">%s</pre>
+			<hr>
+			<div style="text-align: center; margin: 20px 0;">%s</div>
+			
+			<div style="background-color: #f9f9f9; padding: 20px; border-radius: 5px; margin-top: 40px;">
+				<h3>Page Comments</h3>
+				%s
+				%s
+			</div>
+		</div>
+	`, nav, txt, nav, commentsBuilder.String(), commentForm)
+}
+
+func (h *Handler) addComment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", 405)
+		return
+	}
+
+	bookID := r.FormValue("book_id")
+	page, _ := strconv.Atoi(r.FormValue("page"))
+	username := r.FormValue("username")
+	text := r.FormValue("text")
+
+	if username == "" {
+		username = "Anonymous"
+	}
+
+	err := h.commentService.AddComment(r.Context(), bookID, page, "anon-id", username, text)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+
+	http.Redirect(w, r, fmt.Sprintf("/read?id=%s&page=%d", bookID, page), http.StatusSeeOther)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/domain/user.go ---
+package domain
+
+import "context"
+
+type User struct {
+	ID           string
+	Username     string
+	PasswordHash string
+}
+
+type UserRepository interface {
+	Create(ctx context.Context, u *User) error
+	GetByUsername(ctx context.Context, username string) (*User, error)
+	GetByID(ctx context.Context, id string) (*User, error)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/domain/book.go ---
+package domain
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+)
+
+type Format string
+
+const (
+	FormatPDF  Format = "pdf"
+	FormatEPUB Format = "epub"
+	FormatFB2  Format = "fb2"
+)
+
+var ErrUnsupportedFormat = errors.New("Unsupported book format")
+var ErrBookNotFound = errors.New("Book not found")
+
+type Book struct {
+	ID      string
+	Title   string
+	Author  string
+	Format  Format
+	Content []byte
+}
+
+func ParseFormat(filename string) (Format, error) {
+	extMap := map[string]Format{
+		".pdf": FormatPDF,
+		".fb2": FormatFB2,
+	}
+
+	ext := strings.ToLower(filepath.Ext(filename))
+	format, ok := extMap[ext]
+	if !ok {
+		return "", ErrUnsupportedFormat
+	}
+	return format, nil
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/domain/repository.go ---
+package domain
+
+import "context"
+
+type BookRepository interface {
+	GetByID(ctx context.Context, id string) (*Book, error)
+	GetAll(ctx context.Context) ([]Book, error)
+	Save(ctx context.Context, b *Book) error
+}
+
+type FormatReader interface {
+	Supports() Format
+	ReadPage(content []byte, pageNum int) (text string, totalPages int, err error)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/domain/comment.go ---
+package domain
+
+import (
+	"context"
+	"time"
+)
+
+type Comment struct {
+	ID        string
+	BookID    string
+	PageNum   int
+	UserID    string
+	Username  string
+	Text      string
+	CreatedAt time.Time
+}
+
+type CommentRepository interface {
+	Create(ctx context.Context, c *Comment) error
+	GetByBookAndPage(ctx context.Context, bookID string, page int) ([]Comment, error)
+}
+
+--- END OF FILE ---
+
+--- FILE: ./book-reader/internal/domain/events.go ---
+package domain
+
+import "context"
+
+// Event represents a domain event
+type Event interface {
+	EventName() string
+}
+
+// CommentAddedEvent is emitted when a user comments on a page
+type CommentAddedEvent struct {
+	Comment *Comment
+}
+
+func (e CommentAddedEvent) EventName() string {
+	return "CommentAdded"
+}
+
+// EventBus defines the interface for publishing and subscribing to domain events
+type EventBus interface {
+	Publish(ctx context.Context, event Event) error
+	Subscribe(eventName string, handler func(ctx context.Context, event Event) error)
+}
+
+--- END OF FILE ---
+

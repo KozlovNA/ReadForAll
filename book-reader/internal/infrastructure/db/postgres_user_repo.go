@@ -6,36 +6,37 @@ import (
 	"database/sql"
 )
 
-type PostgresUserRepository struct {
+type PostgresCommentRepository struct {
 	db *sql.DB
 }
 
-func NewPostgresUserRepository(db *sql.DB) *PostgresUserRepository {
-	return &PostgresUserRepository{db: db}
+func NewPostgresCommentRepository(db *sql.DB) *PostgresCommentRepository {
+	return &PostgresCommentRepository{db: db}
 }
 
-func (r *PostgresUserRepository) Create(ctx context.Context, u *domain.User) error {
-	_, err := r.db.ExecContext(ctx, "INSERT INTO users (id, username, password_hash) VALUES ($1, $2, $3)",
-		u.ID, u.Username, u.PasswordHash)
+func (r *PostgresCommentRepository) Create(ctx context.Context, c *domain.Comment) error {
+	_, err := r.db.ExecContext(ctx,
+		"INSERT INTO comments (id, book_id, page_num, user_id, username, text, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		c.ID, c.BookID, c.PageNum, c.UserID, c.Username, c.Text, c.CreatedAt)
 	return err
 }
 
-func (r *PostgresUserRepository) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
-	var u domain.User
-	err := r.db.QueryRowContext(ctx, "SELECT id, username, password_hash FROM users WHERE username = $1", username).
-		Scan(&u.ID, &u.Username, &u.PasswordHash)
+func (r *PostgresCommentRepository) GetByBookAndPage(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {
+	rows, err := r.db.QueryContext(ctx,
+		"SELECT id, book_id, page_num, user_id, username, text, created_at FROM comments WHERE book_id = $1 AND page_num = $2 ORDER BY created_at ASC",
+		bookID, page)
 	if err != nil {
 		return nil, err
 	}
-	return &u, nil
-}
+	defer rows.Close()
 
-func (r *PostgresUserRepository) GetByID(ctx context.Context, id string) (*domain.User, error) {
-	var u domain.User
-	err := r.db.QueryRowContext(ctx, "SELECT id, username, password_hash FROM users WHERE id = $1", id).
-		Scan(&u.ID, &u.Username, &u.PasswordHash)
-	if err != nil {
-		return nil, err
+	var comments []domain.Comment
+	for rows.Next() {
+		var c domain.Comment
+		if err := rows.Scan(&c.ID, &c.BookID, &c.PageNum, &c.UserID, &c.Username, &c.Text, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		comments = append(comments, c)
 	}
-	return &u, nil
+	return comments, nil
 }

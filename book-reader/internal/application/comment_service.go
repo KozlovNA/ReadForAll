@@ -10,16 +10,20 @@ import (
 )
 
 type CommentService struct {
-	repo domain.CommentRepository
+	repo     domain.CommentRepository
+	eventBus domain.EventBus
 }
 
-func NewCommentService(repo domain.CommentRepository) *CommentService {
-	return &CommentService{repo: repo}
+func NewCommentService(repo domain.CommentRepository, eventBus domain.EventBus) *CommentService {
+	return &CommentService{
+		repo:     repo,
+		eventBus: eventBus,
+	}
 }
 
 func (s *CommentService) AddComment(ctx context.Context, bookID string, page int, userID, username, text string) error {
 	if text == "" {
-		return errors.New("комментарий не может быть пустым")
+		return errors.New("комментарий не может быть пустым") // comment cannot be empty
 	}
 
 	comment := &domain.Comment{
@@ -32,7 +36,16 @@ func (s *CommentService) AddComment(ctx context.Context, bookID string, page int
 		CreatedAt: time.Now(),
 	}
 
-	return s.repo.Create(ctx, comment)
+	err := s.repo.Create(ctx, comment)
+	if err != nil {
+		return err
+	}
+
+	if s.eventBus != nil {
+		_ = s.eventBus.Publish(ctx, domain.CommentAddedEvent{Comment: comment})
+	}
+
+	return nil
 }
 
 func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {

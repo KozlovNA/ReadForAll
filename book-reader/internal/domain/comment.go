@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 )
 
-var ErrEmptyComment = errors.New("Comment must contain something")
+var ErrEmptyComment = errors.New("Comment must contain something.")
 
 type Comment struct {
 	ID        string

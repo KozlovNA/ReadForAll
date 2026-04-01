@@ -113,7 +113,7 @@ func paginateByVisualLines(text string, linesPerPage int, charsPerLine int) []st
 				runes = runes[charsPerLine:]
 			} else {
 				lines = append(lines, string(runes[:breakPoint]))
-				runes = runes[breakPoint+1:] // +1 to skip the space itself
+				runes = runes[breakPoint+1:]
 			}
 		}
 	}

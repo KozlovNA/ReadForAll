@@ -29,7 +29,7 @@ func main() {
 	}
 	defer conn.Close()
 
-	// Perform DB Migrations
+	// DB Migrations
 	_, err = conn.Exec(`
 		CREATE TABLE IF NOT EXISTS books (
 			id TEXT PRIMARY KEY, title TEXT, author TEXT, format TEXT, content BYTEA
@@ -48,14 +48,14 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 1. Infrastructure (Event Bus, Repositories)
+	// Infrastructure
 	eventBus := events.NewLocalEventBus()
 
 	bookRepo, _ := db.NewPostgresBookRepository(dsn)
 	cachedBookRepo := cache.NewCachedBookRepository(bookRepo)
 	commentRepo := db.NewPostgresCommentRepository(conn)
 
-	// Subscribe to DDD Policies (e.g. Logging that a comment was made)
+	// Subscribe to DDD Policies
 	eventBus.Subscribe("CommentAdded", func(ctx context.Context, e domain.Event) error {
 		commentEvent := e.(domain.CommentAddedEvent)
 		log.Printf("[EVENT] User %s added a comment to Book %s, Page %d",
@@ -65,14 +65,14 @@ func main() {
 		return nil
 	})
 
-	// 2. Application Services
+	// Application Services
 	bookSvc := application.NewBookService(cachedBookRepo)
 	bookSvc.RegisterReader(&parsers.PDFReader{})
 	bookSvc.RegisterReader(&parsers.FB2Reader{})
 
 	commentSvc := application.NewCommentService(commentRepo, eventBus)
 
-	// 3. Interface Adapters (HTTP)
+	// Interface Adapters (HTTP)
 	h := transport.NewHandler(bookSvc, commentSvc)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)

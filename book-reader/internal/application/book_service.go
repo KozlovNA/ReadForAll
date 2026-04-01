@@ -26,12 +26,9 @@ func (s *BookService) ListBooks(ctx context.Context) ([]domain.Book, error) {
 	return s.repo.GetAll(ctx)
 }
 
-// Delegate creation logic to the domain factory
 func (s *BookService) AddBook(ctx context.Context, title, author string, format domain.Format, content []byte) error {
-	// 1. Create the aggregate using the Domain Factory
 	book := domain.NewBook(title, author, format, content)
 
-	// 2. Persist
 	return s.repo.Save(ctx, book)
 }
 

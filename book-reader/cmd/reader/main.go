@@ -2,10 +2,13 @@ package main
 
 import (
 	"book-reader/internal/application"
+	"book-reader/internal/domain"
 	"book-reader/internal/infrastructure/cache"
 	"book-reader/internal/infrastructure/db"
+	"book-reader/internal/infrastructure/events"
 	"book-reader/internal/infrastructure/parsers"
 	transport "book-reader/internal/transport/http"
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -24,21 +27,53 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer conn.Close()
 
-	_, err = conn.Exec(`CREATE TABLE IF NOT EXISTS books (
-		id TEXT PRIMARY KEY, title TEXT, author TEXT, format TEXT, content BYTEA
-	)`)
+	// DB Migrations
+	_, err = conn.Exec(`
+		CREATE TABLE IF NOT EXISTS books (
+			id TEXT PRIMARY KEY, title TEXT, author TEXT, format TEXT, content BYTEA
+		);
+		CREATE TABLE IF NOT EXISTS comments (
+			id TEXT PRIMARY KEY, 
+			book_id TEXT, 
+			page_num INT, 
+			user_id TEXT, 
+			username TEXT, 
+			text TEXT, 
+			created_at TIMESTAMP
+		);
+	`)
 	if err != nil {
 		log.Fatal(err)
 	}
-	conn.Close()
 
-	repo, _ := db.NewPostgresBookRepository(dsn)
-	svc := application.NewBookService(cache.NewCachedBookRepository(repo))
-	svc.RegisterReader(&parsers.PDFReader{})
-	svc.RegisterReader(&parsers.FB2Reader{})
+	// Infrastructure
+	eventBus := events.NewLocalEventBus()
 
-	h := transport.NewHandler(svc)
+	bookRepo, _ := db.NewPostgresBookRepository(dsn)
+	cachedBookRepo := cache.NewCachedBookRepository(bookRepo)
+	commentRepo := db.NewPostgresCommentRepository(conn)
+
+	// Subscribe to DDD Policies
+	eventBus.Subscribe("CommentAdded", func(ctx context.Context, e domain.Event) error {
+		commentEvent := e.(domain.CommentAddedEvent)
+		log.Printf("[EVENT] User %s added a comment to Book %s, Page %d",
+			commentEvent.Comment.Username,
+			commentEvent.Comment.BookID,
+			commentEvent.Comment.PageNum)
+		return nil
+	})
+
+	// Application Services
+	bookSvc := application.NewBookService(cachedBookRepo)
+	bookSvc.RegisterReader(&parsers.PDFReader{})
+	bookSvc.RegisterReader(&parsers.FB2Reader{})
+
+	commentSvc := application.NewCommentService(commentRepo, eventBus)
+
+	// Interface Adapters (HTTP)
+	h := transport.NewHandler(bookSvc, commentSvc)
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
 

@@ -3,38 +3,39 @@ package application
 import (
 	"book-reader/internal/domain"
 	"context"
-	"errors"
-	"time"
-
-	"github.com/google/uuid"
 )
 
 type CommentService struct {
-	repo domain.CommentRepository
+	repo     domain.CommentRepository
+	eventBus domain.EventBus
 }
 
-func NewCommentService(repo domain.CommentRepository) *CommentService {
-	return &CommentService{repo: repo}
+func NewCommentService(repo domain.CommentRepository, eventBus domain.EventBus) *CommentService {
+	return &CommentService{
+		repo:     repo,
+		eventBus: eventBus,
+	}
 }
 
 func (s *CommentService) AddComment(ctx context.Context, bookID string, page int, userID, username, text string) error {
-	if text == "" {
-		return errors.New("комментарий не может быть пустым")
+	comment, err := domain.NewComment(bookID, page, userID, username, text)
+	if err != nil {
+		return err
 	}
 
-	comment := &domain.Comment{
-		ID:        uuid.New().String(),
-		BookID:    bookID,
-		PageNum:   page,
-		UserID:    userID,
-		Username:  username,
-		Text:      text,
-		CreatedAt: time.Now(),
+	err = s.repo.Create(ctx, comment)
+	if err != nil {
+		return err
 	}
 
-	return s.repo.Create(ctx, comment)
+	if s.eventBus != nil {
+		_ = s.eventBus.Publish(ctx, domain.CommentAddedEvent{Comment: comment})
+	}
+
+	return nil
 }
 
-func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) ([]domain.Comment, error) {
+func (s *CommentService) GetPageComments(ctx context.Context, bookID string, page int) (
+	[]domain.Comment, error) {
 	return s.repo.GetByBookAndPage(ctx, bookID, page)
 }
